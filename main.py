@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import filedialog
+from tkinter import filedialog, simpledialog
 import tifffile as tiff
 import numpy as np
 from PIL import Image, ImageTk
@@ -11,19 +11,75 @@ class Masker3D:
         
         self.stack = None
         self.mask = None
+        self.imported_mask = None
         self.z_index = 0
+        self.show_mask = True
+        
+        # offsets for panning
+        self.offset_x = 0
+        self.offset_y = 0
+        self.pan_start_x = 0
+        self.pan_start_y = 0
 
-        self.btn_load = tk.Button(root, text="Load 3D .tif file", command=self.load_file)
-        self.btn_load.pack()
+        # create frames for layout
+        self.left_frame = tk.Frame(root)
+        self.left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=10)
 
-        self.canvas = tk.Canvas(root, width=600, height=500)
+        self.right_frame = tk.Frame(root)
+        self.right_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+        self.btn_load = tk.Button(self.left_frame, text="Load 3D .tif file", command=self.load_file)
+        self.btn_load.pack(pady=5, fill=tk.X)
+
+        self.btn_specify = tk.Button(self.left_frame, text="Specify Constraints", command=self.specify_constraints)
+        self.btn_specify.pack(pady=5, fill=tk.X)
+
+        self.canvas = tk.Canvas(self.right_frame, width=600, height=500)
         self.canvas.pack()
 
-        self.slider = tk.Scale(root, from_=0, to=100, orient="horizontal", command=self.update_slice)
+        # bind mouse event for painting
+        self.brush_size = 1  # Brush radius in pixels
+        self.canvas.bind("<Button-1>", lambda e: self.paint(e, erase=False))
+        self.canvas.bind("<B1-Motion>", lambda e: self.paint(e, erase=False))
+
+        # bind mouse event for erasing
+        self.canvas.bind("<Button-3>", lambda e: self.paint(e, erase=True))
+        self.canvas.bind("<B3-Motion>", lambda e: self.paint(e, erase=True))
+
+        # bind mouse wheel event for zoom (requires Ctrl/Cmd to distinguish from pan)
+        self.zoom_factor = 1.0
+        self.canvas.bind("<Control-MouseWheel>", self.zoom)
+        self.canvas.bind("<Command-MouseWheel>", self.zoom)
+        self.canvas.bind("<Control-Button-4>", self.zoom)
+        self.canvas.bind("<Control-Button-5>", self.zoom)
+
+        # bind scroll events for panning (trackpad swipe)
+        self.canvas.bind("<MouseWheel>", self.pan_scroll_y)
+        self.canvas.bind("<Button-4>", self.pan_scroll_y)
+        self.canvas.bind("<Button-5>", self.pan_scroll_y)
+        
+        self.canvas.bind("<Shift-MouseWheel>", self.pan_scroll_x)
+        self.canvas.bind("<Shift-Button-4>", self.pan_scroll_x)
+        self.canvas.bind("<Shift-Button-5>", self.pan_scroll_x)
+
+        # bind middle click for panning
+        self.canvas.bind("<Button-2>", self.start_pan)
+        self.canvas.bind("<B2-Motion>", self.pan)
+
+        self.slider = tk.Scale(self.right_frame, from_=0, to=100, orient="horizontal", command=self.update_slice)
         self.slider.pack(fill="x")
 
-        self.btn_mask = tk.Button(root, text="Apply Threshold Mask", command=self.apply_segmentation_mask)
-        self.btn_mask.pack()
+        self.btn_mask = tk.Button(self.left_frame, text="Apply Mask", command=self.apply_segmentation_mask)
+        self.btn_mask.pack(pady=5, fill=tk.X)
+
+        self.btn_rm_mask = tk.Button(self.left_frame, text="View without Mask", command=self.view_original)
+        self.btn_rm_mask.pack(pady=5, fill=tk.X)
+
+        self.btn_import_mask = tk.Button(self.left_frame, text="Import Mask", command=self.import_mask)
+        self.btn_import_mask.pack(pady=5, fill=tk.X)
+
+        self.btn_export = tk.Button(self.left_frame, text="Export Mask", command=self.export_mask)
+        self.btn_export.pack(pady=5, fill=tk.X)
 
     def load_file(self):
         file_path = filedialog.askopenfilename(filetypes=[("tiff files", "*.tif *.tiff")])
@@ -31,16 +87,78 @@ class Masker3D:
             # load as (Z, Y, X)
             self.stack = tiff.imread(file_path)
             self.mask = np.zeros_like(self.stack, dtype=np.uint8)
+            self.imported_mask = None
+            self.show_mask = True
             
             self.slider.config(to=len(self.stack) - 1)
             self.show_slice()
 
+    def specify_constraints(self):
+        x = simpledialog.askinteger("Input", "Enter X dimension (width):", parent=self.root, minvalue=1)
+        if x is None: return
+        
+        y = simpledialog.askinteger("Input", "Enter Y dimension (height):", parent=self.root, minvalue=1)
+        if y is None: return
+        
+        z = simpledialog.askinteger("Input", "Enter Z dimension (number of slices):", parent=self.root, minvalue=1)
+        if z is None: return
+
+        self.stack = np.zeros((z, y, x), dtype=np.uint8)
+        self.mask = np.zeros_like(self.stack, dtype=np.uint8)
+        self.imported_mask = None
+        self.show_mask = True
+        self.z_index = 0
+        self.slider.config(to=len(self.stack) - 1)
+        self.slider.set(0)
+        self.show_slice()
+
     def apply_segmentation_mask(self):
         # TODO: Use cellpose image segmentation model to create bitmask and display it
         # Currently just shows all nonzero values as part of the mask when pressed
-        self.mask = self.stack
+        if self.stack is None:
+            return
+            
+        self.show_mask = True
+        if not np.any(self.mask):
+            if self.imported_mask is not None:
+                self.mask = self.imported_mask.copy()
+            else:
+                self.mask = (self.stack > 0).astype(np.uint8) * 255
         self.show_slice()
-        pass
+
+    def view_original(self):
+        self.show_mask = False
+        self.show_slice()
+
+    def export_mask(self):
+        if self.mask is None:
+            return
+        file_path = filedialog.asksaveasfilename(
+            defaultextension=".tif",
+            filetypes=[("TIFF files", "*.tif *.tiff"), ("All files", "*.*")],
+            title="Save Mask As"
+        )
+        if file_path:
+            tiff.imwrite(file_path, self.mask)
+            print(f"Mask exported successfully to {file_path}")
+
+    def import_mask(self):
+        file_path = filedialog.askopenfilename(filetypes=[("tiff files", "*.tif *.tiff")])
+        if file_path:
+            imported_mask = tiff.imread(file_path)
+            self.imported_mask = imported_mask.copy()
+            self.show_mask = True
+            if self.stack is None:
+                self.stack = np.zeros_like(imported_mask, dtype=np.uint8)
+                self.mask = imported_mask.copy()
+                self.z_index = 0
+                self.slider.config(to=len(self.stack) - 1)
+                self.slider.set(0)
+            else:
+                if self.stack.shape != imported_mask.shape:
+                    print(f"Warning: Imported mask shape {imported_mask.shape} does not match current image shape {self.stack.shape}.")
+                self.mask = imported_mask.copy()
+            self.show_slice()
 
     def show_slice(self):
         if self.stack is None: return
@@ -50,23 +168,112 @@ class Masker3D:
         mask_slice = self.mask[self.z_index]
 
         # normalization from 0-255 for display
-        img_display = ((img_slice - img_slice.min()) / (img_slice.max() - img_slice.min()) * 255).astype(np.uint8)
+        img_min = img_slice.min()
+        img_max = img_slice.max()
+        if img_max > img_min:
+            img_display = ((img_slice - img_min) / (img_max - img_min) * 255).astype(np.uint8)
+        else:
+            img_display = np.zeros_like(img_slice, dtype=np.uint8)
         
         # merge Mask (will use red as overlay)
         img_rgb = Image.fromarray(img_display).convert("RGB")
-        mask_overlay = Image.fromarray(mask_slice).convert("L")
         
-        # create red tint where the mask is active
-        red_mask = Image.new("RGB", img_rgb.size, (255, 0, 0))
-        img_final = Image.composite(red_mask, img_rgb, mask_overlay)
+        if self.show_mask:
+            mask_overlay = Image.fromarray(mask_slice).convert("L")
+            # create red tint where the mask is active
+            red_mask = Image.new("RGB", img_rgb.size, (255, 0, 0))
+            img_final = Image.composite(red_mask, img_rgb, mask_overlay)
+        else:
+            img_final = img_rgb
+
+        if self.zoom_factor != 1.0:
+            new_size = (max(1, int(img_final.width * self.zoom_factor)), 
+                        max(1, int(img_final.height * self.zoom_factor)))
+            img_final = img_final.resize(new_size, Image.NEAREST)
 
         self.tk_img = ImageTk.PhotoImage(image=img_final)
-        self.canvas.create_image(0, 0, anchor="nw", image=self.tk_img)
+        self.canvas.delete("all")
+        self.canvas.create_image(self.offset_x, self.offset_y, anchor="nw", image=self.tk_img)
         print(f'Show Slice z: {self.z_index}')
 
     def update_slice(self, val):
         self.z_index = int(val)
         self.show_slice()
+
+    def zoom(self, event):
+        # respond to scroll wheel event
+        if hasattr(event, 'delta') and event.delta != 0:
+            if event.delta > 0:
+                self.zoom_factor *= 1.1
+            else:
+                self.zoom_factor /= 1.1
+        elif hasattr(event, 'num') and event.num in (4, 5):
+            if event.num == 4:
+                self.zoom_factor *= 1.1
+            elif event.num == 5:
+                self.zoom_factor /= 1.1
+                
+        # clamp zoom factor to prevent getting too small or too large
+        self.zoom_factor = max(0.1, min(self.zoom_factor, 50.0))
+        self.show_slice()
+
+    def pan_scroll_y(self, event):
+        if hasattr(event, 'delta') and event.delta != 0:
+            delta = event.delta
+            if abs(delta) >= 120:
+                delta = (delta / 120) * 20
+            self.offset_y += delta
+        elif hasattr(event, 'num'):
+            if event.num == 4:
+                self.offset_y += 20
+            elif event.num == 5:
+                self.offset_y -= 20
+        self.show_slice()
+
+    def pan_scroll_x(self, event):
+        if hasattr(event, 'delta') and event.delta != 0:
+            delta = event.delta
+            if abs(delta) >= 120:
+                delta = (delta / 120) * 20
+            self.offset_x += delta
+        elif hasattr(event, 'num'):
+            if event.num == 4:
+                self.offset_x += 20
+            elif event.num == 5:
+                self.offset_x -= 20
+        self.show_slice()
+
+    def start_pan(self, event):
+        self.pan_start_x = event.x
+        self.pan_start_y = event.y
+
+    def pan(self, event):
+        dx = event.x - self.pan_start_x
+        dy = event.y - self.pan_start_y
+        self.offset_x += dx
+        self.offset_y += dy
+        self.pan_start_x = event.x
+        self.pan_start_y = event.y
+        self.show_slice()
+
+    def paint(self, event, erase=False):
+        if self.stack is None or self.mask is None:
+            return
+            
+        self.show_mask = True
+            
+        # get canvas coordinates and adjust for zoom and pan
+        x = int((event.x - self.offset_x) / self.zoom_factor)
+        y = int((event.y - self.offset_y) / self.zoom_factor)
+        max_y, max_x = self.stack.shape[1], self.stack.shape[2]
+        
+        # calculate brush bounds, constrained to img dim
+        y_min, y_max = max(0, y - self.brush_size), min(max_y, y + self.brush_size + 1)
+        x_min, x_max = max(0, x - self.brush_size), min(max_x, x + self.brush_size + 1)
+        
+        if y_min < max_y and x_min < max_x and y_max > 0 and x_max > 0:
+            self.mask[self.z_index, y_min:y_max, x_min:x_max] = 0 if erase else 255
+            self.show_slice()
 
 if __name__ == "__main__":
     root = tk.Tk()
