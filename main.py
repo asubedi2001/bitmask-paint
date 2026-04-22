@@ -1,8 +1,10 @@
 import tkinter as tk
-from tkinter import filedialog, simpledialog
+from tkinter import filedialog, simpledialog, messagebox
 import tifffile as tiff
 import numpy as np
 from PIL import Image, ImageTk
+import matplotlib.cm as cm
+from hologram_generator import generate_phase_mask_from_bitmask
 
 class Masker3D:
     def __init__(self, root):
@@ -69,17 +71,23 @@ class Masker3D:
         self.slider = tk.Scale(self.right_frame, from_=0, to=100, orient="horizontal", command=self.update_slice)
         self.slider.pack(fill="x")
 
-        self.btn_mask = tk.Button(self.left_frame, text="Apply Mask", command=self.apply_segmentation_mask)
+        self.btn_mask = tk.Button(self.left_frame, text="Apply Bit Mask", command=self.apply_segmentation_mask)
         self.btn_mask.pack(pady=5, fill=tk.X)
 
-        self.btn_rm_mask = tk.Button(self.left_frame, text="View without Mask", command=self.view_original)
+        self.btn_rm_mask = tk.Button(self.left_frame, text="View without Bit Mask", command=self.view_original)
         self.btn_rm_mask.pack(pady=5, fill=tk.X)
 
-        self.btn_import_mask = tk.Button(self.left_frame, text="Import Mask", command=self.import_mask)
+        self.btn_delete_mask = tk.Button(self.left_frame, text="Delete Bit Mask", command=self.delete_mask)
+        self.btn_delete_mask.pack(pady=5, fill=tk.X)
+
+        self.btn_import_mask = tk.Button(self.left_frame, text="Import Bit Mask", command=self.import_mask)
         self.btn_import_mask.pack(pady=5, fill=tk.X)
 
-        self.btn_export = tk.Button(self.left_frame, text="Export Mask", command=self.export_mask)
+        self.btn_export = tk.Button(self.left_frame, text="Export Bit Mask", command=self.export_mask)
         self.btn_export.pack(pady=5, fill=tk.X)
+
+        self.btn_gen_phase_mask = tk.Button(self.left_frame, text="Generate Phase Mask", command=self.generate_phase_mask)
+        self.btn_gen_phase_mask.pack(pady=5, fill=tk.X)
 
     def load_file(self):
         file_path = filedialog.askopenfilename(filetypes=[("tiff files", "*.tif *.tiff")])
@@ -130,6 +138,14 @@ class Masker3D:
         self.show_mask = False
         self.show_slice()
 
+    def delete_mask(self):
+        if self.mask is None:
+            return
+        self.mask.fill(0)
+        self.imported_mask = None
+        self.show_mask = True
+        self.show_slice()
+
     def export_mask(self):
         if self.mask is None:
             return
@@ -159,6 +175,53 @@ class Masker3D:
                     print(f"Warning: Imported mask shape {imported_mask.shape} does not match current image shape {self.stack.shape}.")
                 self.mask = imported_mask.copy()
             self.show_slice()
+
+    def generate_phase_mask(self):
+        if self.mask is None or not np.any(self.mask):
+            messagebox.showerror("Error", "Mask is empty. Please create or import a mask first.")
+            return
+
+        try:
+            # The hologram generator expects the bitmask in (X, Y, Z) format.
+            # The current mask format is (Z, Y, X).
+            bitmask_xyz = self.mask.transpose(2, 1, 0)
+
+            self.root.config(cursor="watch")
+            self.root.update()
+
+            phase_mask = generate_phase_mask_from_bitmask(bitmask_xyz)
+
+            self.root.config(cursor="")
+            self.root.update()
+
+            self.show_phase_mask(phase_mask)
+
+        except Exception as e:
+            self.root.config(cursor="")
+            self.root.update()
+            messagebox.showerror("Hologram Generation Error", f"An error occurred: {e}")
+            print(f"Hologram generation failed: {e}")
+
+    def show_phase_mask(self, phase_mask):
+        new_window = tk.Toplevel(self.root)
+        new_window.title("Generated Phase Mask")
+
+        p_min, p_max = np.min(phase_mask), np.max(phase_mask)
+        if p_max > p_min:
+            normalized_mask = (phase_mask - p_min) / (p_max - p_min)
+        else:
+            normalized_mask = np.zeros_like(phase_mask, dtype=float)
+
+        colored_mask = (cm.inferno(normalized_mask) * 255).astype(np.uint8)
+        img = Image.fromarray(colored_mask)
+        photo_img = ImageTk.PhotoImage(image=img)
+
+        canvas = tk.Canvas(new_window, width=img.width, height=img.height)
+        canvas.pack()
+        canvas.create_image(0, 0, anchor="nw", image=photo_img)
+
+        # Keep a reference to the image to prevent it from being garbage collected
+        canvas.image = photo_img
 
     def show_slice(self):
         if self.stack is None: return
