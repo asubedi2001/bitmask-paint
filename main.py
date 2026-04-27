@@ -5,6 +5,7 @@ import numpy as np
 from PIL import Image, ImageTk
 import matplotlib.cm as cm
 from hologram_generator import generate_phase_mask_from_bitmask
+from reconstruct_phase_mask import reconstruct
 
 class Masker3D:
     def __init__(self, root):
@@ -16,6 +17,7 @@ class Masker3D:
         self.imported_mask = None
         self.z_index = 0
         self.show_mask = True
+        self.phase_mask = None
         
         # offsets for panning
         self.offset_x = 0
@@ -23,21 +25,26 @@ class Masker3D:
         self.pan_start_x = 0
         self.pan_start_y = 0
 
-        # create frames for layout
+        # create main layout
         self.left_frame = tk.Frame(root)
         self.left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=10)
 
-        self.right_frame = tk.Frame(root)
-        self.right_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+        self.editor_frame = tk.Frame(root)
+        self.editor_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
+        self.phase_mask_frame = tk.Frame(root, bd=2, relief=tk.SUNKEN)
+        self.phase_mask_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        # create left frame widgets (functional buttons)
         self.btn_load = tk.Button(self.left_frame, text="Load 3D .tif file", command=self.load_file)
         self.btn_load.pack(pady=5, fill=tk.X)
 
         self.btn_specify = tk.Button(self.left_frame, text="Specify Constraints", command=self.specify_constraints)
         self.btn_specify.pack(pady=5, fill=tk.X)
 
-        self.canvas = tk.Canvas(self.right_frame, width=600, height=500)
-        self.canvas.pack()
+        # create editor widgets
+        self.canvas = tk.Canvas(self.editor_frame, width=600, height=500)
+        self.canvas.pack(fill=tk.BOTH, expand=True)
 
         # bind mouse event for painting
         self.brush_size = 1  # Brush radius in pixels
@@ -68,8 +75,14 @@ class Masker3D:
         self.canvas.bind("<Button-2>", self.start_pan)
         self.canvas.bind("<B2-Motion>", self.pan)
 
-        self.slider = tk.Scale(self.right_frame, from_=0, to=100, orient="horizontal", command=self.update_slice)
+        self.slider = tk.Scale(self.editor_frame, from_=0, to=100, orient="horizontal", command=self.update_slice)
         self.slider.pack(fill="x")
+
+        # create phase mask frame
+        tk.Label(self.phase_mask_frame, text="Generated Phase Mask").pack(pady=5)
+        self.phase_mask_canvas = tk.Canvas(self.phase_mask_frame, width=600, height=500)
+        self.phase_mask_canvas.pack(fill=tk.BOTH, expand=True)
+        self.phase_mask_canvas.bind("<Configure>", self.on_phase_mask_canvas_resize)
 
         self.btn_mask = tk.Button(self.left_frame, text="Apply Bit Mask", command=self.apply_segmentation_mask)
         self.btn_mask.pack(pady=5, fill=tk.X)
@@ -88,6 +101,12 @@ class Masker3D:
 
         self.btn_gen_phase_mask = tk.Button(self.left_frame, text="Generate Phase Mask", command=self.generate_phase_mask)
         self.btn_gen_phase_mask.pack(pady=5, fill=tk.X)
+
+        self.btn_export_phase_mask = tk.Button(self.left_frame, text="Export Phase Mask", command=self.export_phase_mask)
+        self.btn_export_phase_mask.pack(pady=5, fill=tk.X)
+
+        self.btn_reconstruct = tk.Button(self.left_frame, text="Reconstruct", command=self.reconstruct_hologram)
+        self.btn_reconstruct.pack(pady=5, fill=tk.X)
 
     def load_file(self):
         file_path = filedialog.askopenfilename(filetypes=[("tiff files", "*.tif *.tiff")])
@@ -182,19 +201,19 @@ class Masker3D:
             return
 
         try:
-            # The hologram generator expects the bitmask in (X, Y, Z) format.
-            # The current mask format is (Z, Y, X).
+            # hologram generator expects the bitmask in (X, Y, Z) format.
+            # current mask format is (Z, Y, X).
             bitmask_xyz = self.mask.transpose(2, 1, 0)
 
             self.root.config(cursor="watch")
             self.root.update()
 
-            phase_mask = generate_phase_mask_from_bitmask(bitmask_xyz)
+            self.phase_mask = generate_phase_mask_from_bitmask(bitmask_xyz)
 
             self.root.config(cursor="")
             self.root.update()
 
-            self.show_phase_mask(phase_mask)
+            self.show_phase_mask(self.phase_mask)
 
         except Exception as e:
             self.root.config(cursor="")
@@ -202,26 +221,105 @@ class Masker3D:
             messagebox.showerror("Hologram Generation Error", f"An error occurred: {e}")
             print(f"Hologram generation failed: {e}")
 
-    def show_phase_mask(self, phase_mask):
-        new_window = tk.Toplevel(self.root)
-        new_window.title("Generated Phase Mask")
+    def export_phase_mask(self):
+        if self.phase_mask is None:
+            messagebox.showerror("Error", "No phase mask generated. Please generate one first.")
+            return
+            
+        file_path = filedialog.asksaveasfilename(
+            defaultextension=".tif",
+            filetypes=[("TIFF files", "*.tif *.tiff"), ("NumPy files", "*.npy"), ("All files", "*.*")],
+            title="Save Phase Mask As"
+        )
+        if file_path:
+            if file_path.endswith('.npy'):
+                np.save(file_path, self.phase_mask)
+            else:
+                tiff.imwrite(file_path, self.phase_mask)
+            print(f"Phase mask exported successfully to {file_path}")
+    
+    def reconstruct_hologram(self):
+        if self.phase_mask is None:
+            messagebox.showerror("Error", "No phase mask generated. Please generate one first.")
+            return
 
+        try:
+            self.root.config(cursor="watch")
+            self.root.update()
+
+            recon_img = reconstruct(self.phase_mask)
+
+            self.root.config(cursor="")
+            self.root.update()
+
+            self.show_reconstruction_window(recon_img)
+        except Exception as e:
+            self.root.config(cursor="")
+            self.root.update()
+            messagebox.showerror("Reconstruction Error", f"An error occurred: {e}")
+            print(f"Reconstruction failed: {e}")
+
+    def show_reconstruction_window(self, recon_img):
+        top = tk.Toplevel(self.root)
+        top.title("Reconstructed Hologram")
+
+        r_min, r_max = np.min(recon_img), np.max(recon_img)
+        normalized_img = ((recon_img - r_min) / (r_max - r_min) if r_max > r_min else np.zeros_like(recon_img, dtype=float))
+        
+        colored_img = (cm.inferno(normalized_img) * 255).astype(np.uint8)
+        img = Image.fromarray(colored_img)
+
+        # scale down reconstruction img to make output window smaller
+        new_width = int(img.width * 0.8)
+        new_height = int(img.height * 0.8)
+        img = img.resize((new_width, new_height), Image.NEAREST)
+
+        photo_img = ImageTk.PhotoImage(image=img)
+
+        canvas = tk.Canvas(top, width=img.width, height=img.height)
+        canvas.pack(fill=tk.BOTH, expand=True)
+        canvas.create_image(0, 0, anchor="nw", image=photo_img)
+        canvas.image = photo_img
+
+    def on_phase_mask_canvas_resize(self, event):
+        if self.phase_mask is not None:
+            self.show_phase_mask(self.phase_mask)
+
+    def show_phase_mask(self, phase_mask):
         p_min, p_max = np.min(phase_mask), np.max(phase_mask)
         if p_max > p_min:
             normalized_mask = (phase_mask - p_min) / (p_max - p_min)
         else:
             normalized_mask = np.zeros_like(phase_mask, dtype=float)
-
+        
         colored_mask = (cm.inferno(normalized_mask) * 255).astype(np.uint8)
         img = Image.fromarray(colored_mask)
-        photo_img = ImageTk.PhotoImage(image=img)
 
-        canvas = tk.Canvas(new_window, width=img.width, height=img.height)
-        canvas.pack()
-        canvas.create_image(0, 0, anchor="nw", image=photo_img)
+        # resize image to fit canvas while maintaining aspect ratio
+        canvas_width = self.phase_mask_canvas.winfo_width()
+        canvas_height = self.phase_mask_canvas.winfo_height()
 
-        # Keep a reference to the image to prevent it from being garbage collected
-        canvas.image = photo_img
+        if canvas_width > 1 and canvas_height > 1: # ensure canvas is rendered
+            img_aspect = img.width / img.height
+            canvas_aspect = canvas_width / canvas_height
+            
+            if img_aspect > canvas_aspect:
+                # fit to width
+                new_width = canvas_width
+                new_height = int(new_width / img_aspect)
+            else:
+                # fit to height
+                new_height = canvas_height
+                new_width = int(new_height * img_aspect)
+            
+            resized_img = img.resize((new_width, new_height), Image.NEAREST)
+            photo_img = ImageTk.PhotoImage(image=resized_img)
+        else:
+            photo_img = ImageTk.PhotoImage(image=img)
+
+        self.phase_mask_canvas.delete("all")
+        self.phase_mask_canvas.create_image(canvas_width/2, canvas_height/2, anchor="center", image=photo_img)
+        self.phase_mask_canvas.image = photo_img # Keep a reference
 
     def show_slice(self):
         if self.stack is None: return
