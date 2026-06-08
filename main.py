@@ -201,14 +201,11 @@ class Masker3D:
             return
 
         try:
-            # hologram generator expects the bitmask in (X, Y, Z) format.
-            # current mask format is (Z, Y, X).
-            bitmask_xyz = self.mask.transpose(2, 1, 0)
-
             self.root.config(cursor="watch")
             self.root.update()
 
-            self.phase_mask = generate_phase_mask_from_bitmask(bitmask_xyz)
+            # TODO: test z_scale value changes
+            self.phase_mask = generate_phase_mask_from_bitmask(self.mask, maxiter=25, z_scale=1)
 
             self.root.config(cursor="")
             self.root.update()
@@ -247,39 +244,54 @@ class Masker3D:
             self.root.config(cursor="watch")
             self.root.update()
 
-            recon_img = reconstruct(self.phase_mask)
+            num_z_slices = len(self.stack) if self.stack is not None else 1
+            recon_volume = reconstruct(self.phase_mask, num_z_slices=num_z_slices, z_scale=1)
 
             self.root.config(cursor="")
             self.root.update()
 
-            self.show_reconstruction_window(recon_img)
+            self.show_reconstruction_window(recon_volume)
         except Exception as e:
             self.root.config(cursor="")
             self.root.update()
             messagebox.showerror("Reconstruction Error", f"An error occurred: {e}")
             print(f"Reconstruction failed: {e}")
 
-    def show_reconstruction_window(self, recon_img):
+    def show_reconstruction_window(self, recon_volume):
         top = tk.Toplevel(self.root)
         top.title("Reconstructed Hologram")
 
-        r_min, r_max = np.min(recon_img), np.max(recon_img)
-        normalized_img = ((recon_img - r_min) / (r_max - r_min) if r_max > r_min else np.zeros_like(recon_img, dtype=float))
-        
-        colored_img = (cm.inferno(normalized_img) * 255).astype(np.uint8)
-        img = Image.fromarray(colored_img)
+        recon_canvas = tk.Canvas(top)
+        recon_canvas.pack(fill=tk.BOTH, expand=True)
 
-        # scale down reconstruction img to make output window smaller
-        new_width = int(img.width * 0.8)
-        new_height = int(img.height * 0.8)
-        img = img.resize((new_width, new_height), Image.NEAREST)
+        v_min, v_max = np.min(recon_volume), np.max(recon_volume)
 
-        photo_img = ImageTk.PhotoImage(image=img)
+        def update_recon_slice(val):
+            z = int(val)
+            recon_img = recon_volume[z]
 
-        canvas = tk.Canvas(top, width=img.width, height=img.height)
-        canvas.pack(fill=tk.BOTH, expand=True)
-        canvas.create_image(0, 0, anchor="nw", image=photo_img)
-        canvas.image = photo_img
+            # use global normalization not per slice
+            normalized_img = ((recon_img - v_min) / (v_max - v_min) if v_max > v_min else np.zeros_like(recon_img, dtype=float))
+            
+            colored_img = (cm.inferno(normalized_img) * 255).astype(np.uint8)
+            img = Image.fromarray(colored_img)
+
+            # scale down reconstruction img to make output window smaller
+            new_width = int(img.width * 0.8)
+            new_height = int(img.height * 0.8)
+            img = img.resize((new_width, new_height), Image.NEAREST)
+
+            photo_img = ImageTk.PhotoImage(image=img)
+            
+            recon_canvas.config(width=img.width, height=img.height)
+            recon_canvas.delete("all")
+            recon_canvas.create_image(0, 0, anchor="nw", image=photo_img)
+            recon_canvas.image = photo_img # Keep a reference
+
+        slider = tk.Scale(top, from_=0, to=len(recon_volume)-1, orient="horizontal", command=update_recon_slice)
+        slider.pack(fill="x", side=tk.BOTTOM)
+
+        update_recon_slice(0)
 
     def on_phase_mask_canvas_resize(self, event):
         if self.phase_mask is not None:
