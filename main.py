@@ -260,14 +260,18 @@ class Masker3D:
     def show_reconstruction_window(self, recon_volume):
         top = tk.Toplevel(self.root)
         top.title("Reconstructed Hologram")
+        top.geometry("600x600")
 
         recon_canvas = tk.Canvas(top)
         recon_canvas.pack(fill=tk.BOTH, expand=True)
 
         v_min, v_max = np.min(recon_volume), np.max(recon_volume)
 
-        def update_recon_slice(val):
-            z = int(val)
+        # store z-slice index to help with resize event redraw
+        state = {'z': 0}
+
+        def draw_image(event=None):
+            z = state['z']
             recon_img = recon_volume[z]
 
             # use global normalization not per slice
@@ -276,21 +280,47 @@ class Masker3D:
             colored_img = (cm.inferno(normalized_img) * 255).astype(np.uint8)
             img = Image.fromarray(colored_img)
 
-            # scale down reconstruction img to make output window smaller
-            new_width = int(img.width * 0.8)
-            new_height = int(img.height * 0.8)
-            img = img.resize((new_width, new_height), Image.NEAREST)
+            # get canvas dimensions
+            canvas_width = recon_canvas.winfo_width()
+            canvas_height = recon_canvas.winfo_height()
+
+            # ensure canvas is actually rendered before attempting to resize
+            if canvas_width > 1 and canvas_height > 1:
+                img_aspect = img.width / img.height
+                canvas_aspect = canvas_width / canvas_height
+                
+                if img_aspect > canvas_aspect:
+                    # fit to width
+                    new_width = canvas_width
+                    new_height = int(new_width / img_aspect)
+                else:
+                    # fit to height
+                    new_height = canvas_height
+                    new_width = int(new_height * img_aspect)
+                
+                # require minimum size of 1x1.
+                new_width = max(1, new_width)
+                new_height = max(1, new_height)
+                
+                img = img.resize((new_width, new_height), Image.NEAREST)
 
             photo_img = ImageTk.PhotoImage(image=img)
             
-            recon_canvas.config(width=img.width, height=img.height)
             recon_canvas.delete("all")
-            recon_canvas.create_image(0, 0, anchor="nw", image=photo_img)
-            recon_canvas.image = photo_img # Keep a reference
+            # center image in resized canvas
+            recon_canvas.create_image(canvas_width/2, canvas_height/2, anchor="center", image=photo_img)
+            recon_canvas.image = photo_img
+
+        def update_recon_slice(val):
+            state['z'] = int(val)
+            draw_image()
+
+        recon_canvas.bind("<Configure>", draw_image)
 
         slider = tk.Scale(top, from_=0, to=len(recon_volume)-1, orient="horizontal", command=update_recon_slice)
         slider.pack(fill="x", side=tk.BOTTOM)
 
+        # calculate initial window sizes before the first draw
         update_recon_slice(0)
 
     def on_phase_mask_canvas_resize(self, event):
