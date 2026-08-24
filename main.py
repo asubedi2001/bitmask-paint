@@ -4,8 +4,12 @@ import tifffile as tiff
 import numpy as np
 from PIL import Image, ImageTk
 import matplotlib.cm as cm
+import os
 from hologram_generator import generate_phase_mask_from_bitmask
 from reconstruct_phase_mask import reconstruct
+from settings_dialog import SettingsDialog, DEFAULT_PARAMS
+from coordinate_transform import compute_slm_normal
+import llsm_processor
 
 class Masker3D:
     def __init__(self, root):
@@ -25,9 +29,27 @@ class Masker3D:
         self.pan_start_x = 0
         self.pan_start_y = 0
 
+        # LLSM processing state
+        self.raw_data_path = None
+        self.psf_path = None
+        self.otf_path = None
+        self.processing_params = dict(DEFAULT_PARAMS)
+
+
+
         # create main layout
         self.left_frame = tk.Frame(root)
         self.left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=10, pady=10)
+
+        # make left panel scrollable for all the buttons
+        self.left_canvas = tk.Canvas(self.left_frame, width=200)
+        self.left_scrollbar = tk.Scrollbar(self.left_frame, orient="vertical", command=self.left_canvas.yview)
+        self.left_inner = tk.Frame(self.left_canvas)
+        self.left_inner.bind("<Configure>", lambda e: self.left_canvas.configure(scrollregion=self.left_canvas.bbox("all")))
+        self.left_canvas.create_window((0, 0), window=self.left_inner, anchor="nw")
+        self.left_canvas.configure(yscrollcommand=self.left_scrollbar.set)
+        self.left_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.left_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
         self.editor_frame = tk.Frame(root)
         self.editor_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -35,19 +57,44 @@ class Masker3D:
         self.phase_mask_frame = tk.Frame(root, bd=2, relief=tk.SUNKEN)
         self.phase_mask_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=10, pady=10)
 
-        # create left frame widgets (functional buttons)
-        self.btn_load = tk.Button(self.left_frame, text="Load 3D .tif file", command=self.load_file)
-        self.btn_load.pack(pady=5, fill=tk.X)
+        # ── LLSM Processing Section ──
+        llsm_frame = tk.LabelFrame(self.left_inner, text="LLSM Processing", padx=5, pady=5)
+        llsm_frame.pack(pady=5, fill=tk.X)
 
-        self.btn_specify = tk.Button(self.left_frame, text="Specify Constraints", command=self.specify_constraints)
-        self.btn_specify.pack(pady=5, fill=tk.X)
+        self.btn_load_raw = tk.Button(llsm_frame, text="Load Raw LLSM Data", command=self.load_raw_llsm)
+        self.btn_load_raw.pack(pady=2, fill=tk.X)
+
+        self.btn_load_psf = tk.Button(llsm_frame, text="Load PSF", command=self.load_psf)
+        self.btn_load_psf.pack(pady=2, fill=tk.X)
+
+        self.btn_settings = tk.Button(llsm_frame, text="Processing Settings", command=self.open_settings)
+        self.btn_settings.pack(pady=2, fill=tk.X)
+
+        self.btn_process = tk.Button(llsm_frame, text="Process Raw Image", command=self.process_raw_image)
+        self.btn_process.pack(pady=2, fill=tk.X)
+
+        self.btn_deskew = tk.Button(llsm_frame, text="Deskew Only", command=self.deskew_only)
+        self.btn_deskew.pack(pady=2, fill=tk.X)
+
+        self.llsm_status_label = tk.Label(llsm_frame, text="No data loaded", fg="gray", wraplength=180, justify="left")
+        self.llsm_status_label.pack(pady=2, fill=tk.X)
+
+        # ── Image / Mask Section ──
+        mask_frame = tk.LabelFrame(self.left_inner, text="Image & Mask", padx=5, pady=5)
+        mask_frame.pack(pady=5, fill=tk.X)
+
+        self.btn_load = tk.Button(mask_frame, text="Load 3D .tif file", command=self.load_file)
+        self.btn_load.pack(pady=2, fill=tk.X)
+
+        self.btn_specify = tk.Button(mask_frame, text="Specify Constraints", command=self.specify_constraints)
+        self.btn_specify.pack(pady=2, fill=tk.X)
 
         # create editor widgets
         self.canvas = tk.Canvas(self.editor_frame, width=600, height=500)
         self.canvas.pack(fill=tk.BOTH, expand=True)
 
         # bind mouse event for painting
-        self.brush_size = 1  # Brush radius in pixels
+        self.brush_size = 0  # Brush radius in pixels (0 for single 1x1 voxel)
         self.canvas.bind("<Button-1>", lambda e: self.paint(e, erase=False))
         self.canvas.bind("<B1-Motion>", lambda e: self.paint(e, erase=False))
 
@@ -84,29 +131,35 @@ class Masker3D:
         self.phase_mask_canvas.pack(fill=tk.BOTH, expand=True)
         self.phase_mask_canvas.bind("<Configure>", self.on_phase_mask_canvas_resize)
 
-        self.btn_mask = tk.Button(self.left_frame, text="Apply Bit Mask", command=self.apply_segmentation_mask)
-        self.btn_mask.pack(pady=5, fill=tk.X)
+        self.btn_mask = tk.Button(mask_frame, text="Apply Bit Mask", command=self.apply_segmentation_mask)
+        self.btn_mask.pack(pady=2, fill=tk.X)
 
-        self.btn_rm_mask = tk.Button(self.left_frame, text="View without Bit Mask", command=self.view_original)
-        self.btn_rm_mask.pack(pady=5, fill=tk.X)
+        self.btn_rm_mask = tk.Button(mask_frame, text="View without Bit Mask", command=self.view_original)
+        self.btn_rm_mask.pack(pady=2, fill=tk.X)
 
-        self.btn_delete_mask = tk.Button(self.left_frame, text="Delete Bit Mask", command=self.delete_mask)
-        self.btn_delete_mask.pack(pady=5, fill=tk.X)
+        self.btn_delete_mask = tk.Button(mask_frame, text="Delete Bit Mask", command=self.delete_mask)
+        self.btn_delete_mask.pack(pady=2, fill=tk.X)
 
-        self.btn_import_mask = tk.Button(self.left_frame, text="Import Bit Mask", command=self.import_mask)
-        self.btn_import_mask.pack(pady=5, fill=tk.X)
+        self.btn_import_mask = tk.Button(mask_frame, text="Import Bit Mask", command=self.import_mask)
+        self.btn_import_mask.pack(pady=2, fill=tk.X)
 
-        self.btn_export = tk.Button(self.left_frame, text="Export Bit Mask", command=self.export_mask)
-        self.btn_export.pack(pady=5, fill=tk.X)
+        self.btn_export = tk.Button(mask_frame, text="Export Bit Mask", command=self.export_mask)
+        self.btn_export.pack(pady=2, fill=tk.X)
 
-        self.btn_gen_phase_mask = tk.Button(self.left_frame, text="Generate Phase Mask", command=self.generate_phase_mask)
-        self.btn_gen_phase_mask.pack(pady=5, fill=tk.X)
 
-        self.btn_export_phase_mask = tk.Button(self.left_frame, text="Export Phase Mask", command=self.export_phase_mask)
-        self.btn_export_phase_mask.pack(pady=5, fill=tk.X)
 
-        self.btn_reconstruct = tk.Button(self.left_frame, text="Reconstruct", command=self.reconstruct_hologram)
-        self.btn_reconstruct.pack(pady=5, fill=tk.X)
+        # ── Phase Mask Section ──
+        phase_frame = tk.LabelFrame(self.left_inner, text="Phase Mask", padx=5, pady=5)
+        phase_frame.pack(pady=5, fill=tk.X)
+
+        self.btn_gen_phase_mask = tk.Button(phase_frame, text="Generate Phase Mask", command=self.generate_phase_mask)
+        self.btn_gen_phase_mask.pack(pady=2, fill=tk.X)
+
+        self.btn_export_phase_mask = tk.Button(phase_frame, text="Export Phase Mask", command=self.export_phase_mask)
+        self.btn_export_phase_mask.pack(pady=2, fill=tk.X)
+
+        self.btn_reconstruct = tk.Button(phase_frame, text="Reconstruct", command=self.reconstruct_hologram)
+        self.btn_reconstruct.pack(pady=2, fill=tk.X)
 
     def load_file(self):
         file_path = filedialog.askopenfilename(filetypes=[("tiff files", "*.tif *.tiff")])
@@ -204,8 +257,13 @@ class Masker3D:
             self.root.config(cursor="watch")
             self.root.update()
 
-            # TODO: test z_scale value changes
-            self.phase_mask = generate_phase_mask_from_bitmask(self.mask, maxiter=25, z_scale=1)
+            # Compute the SLM beam normal from the configured SLM angle
+            params = self.processing_params
+            slm_normal = compute_slm_normal(params['slm_angle'])
+
+            self.phase_mask = generate_phase_mask_from_bitmask(
+                self.mask, maxiter=25, z_scale=1, slm_normal=slm_normal
+            )
 
             self.root.config(cursor="")
             self.root.update()
@@ -359,6 +417,8 @@ class Masker3D:
         else:
             img_final = img_rgb
 
+
+
         if self.zoom_factor != 1.0:
             new_size = (max(1, int(img_final.width * self.zoom_factor)), 
                         max(1, int(img_final.height * self.zoom_factor)))
@@ -428,6 +488,160 @@ class Masker3D:
         self.pan_start_x = event.x
         self.pan_start_y = event.y
         self.show_slice()
+
+
+
+    # ── LLSM Processing Methods ──
+
+    def load_raw_llsm(self):
+        """Load a raw LLSM TIFF stack."""
+        file_path = filedialog.askopenfilename(
+            filetypes=[("TIFF files", "*.tif *.tiff")],
+            title="Select Raw LLSM Data"
+        )
+        if file_path:
+            self.raw_data_path = file_path
+            filename = os.path.basename(file_path)
+            self.llsm_status_label.config(text=f"Raw: {filename}", fg="blue")
+            print(f"Loaded raw LLSM data: {file_path}")
+
+    def load_psf(self):
+        """Load a PSF TIFF file for deconvolution."""
+        file_path = filedialog.askopenfilename(
+            filetypes=[("TIFF files", "*.tif *.tiff")],
+            title="Select PSF File"
+        )
+        if file_path:
+            self.psf_path = file_path
+            filename = os.path.basename(file_path)
+            current = self.llsm_status_label.cget("text")
+            self.llsm_status_label.config(text=f"{current}\nPSF: {filename}", fg="blue")
+            print(f"Loaded PSF: {file_path}")
+
+    def open_settings(self):
+        """Open the processing settings dialog."""
+        dialog = SettingsDialog(self.root, self.processing_params)
+        self.root.wait_window(dialog)
+        if dialog.result is not None:
+            self.processing_params.update(dialog.result)
+            print(f"Settings updated: {self.processing_params}")
+
+    def process_raw_image(self):
+        """Run deskew + deconvolution on loaded raw LLSM data."""
+        if self.raw_data_path is None:
+            messagebox.showerror("Error", "No raw LLSM data loaded. Use 'Load Raw LLSM Data' first.")
+            return
+
+        if self.psf_path is None:
+            messagebox.showerror("Error", "No PSF file loaded. Use 'Load PSF' first.")
+            return
+
+        if not llsm_processor.is_available():
+            messagebox.showerror("Error",
+                f"pycudadecon is not available:\n{llsm_processor.get_import_error()}\n\n"
+                "Install with: conda install -c conda-forge pycudadecon")
+            return
+
+        try:
+            self.root.config(cursor="watch")
+            self.root.update()
+            self.llsm_status_label.config(text="Generating OTF...", fg="orange")
+            self.root.update()
+
+            # Generate OTF from PSF
+            params = self.processing_params
+            self.otf_path = llsm_processor.make_otf_from_psf(
+                self.psf_path,
+                dz_psf=params['dz_psf'],
+                dx_psf=params['dx_psf']
+            )
+
+            self.llsm_status_label.config(text="Processing (deskew + decon)...", fg="orange")
+            self.root.update()
+
+            # Run deskew + deconvolution
+            result = llsm_processor.process_raw_llsm(
+                self.raw_data_path,
+                self.otf_path,
+                dz_data=params['dz_data'],
+                dx_data=params['dx_data'],
+                deskew_angle=params['deskew_angle'],
+                n_iters=params['n_iters']
+            )
+
+            # Load the processed result as the active stack
+            self.stack = result
+            self.mask = np.zeros_like(self.stack, dtype=np.uint8)
+            self.imported_mask = None
+            self.show_mask = True
+            self.z_index = 0
+            self.slider.config(to=len(self.stack) - 1)
+            self.slider.set(0)
+            self.show_slice()
+
+            self.root.config(cursor="")
+            self.llsm_status_label.config(
+                text=f"Processed: {self.stack.shape[0]} slices\n"
+                     f"Size: {self.stack.shape[2]}x{self.stack.shape[1]}",
+                fg="green"
+            )
+            print(f"LLSM processing complete. Output shape: {self.stack.shape}")
+
+        except Exception as e:
+            self.root.config(cursor="")
+            self.root.update()
+            self.llsm_status_label.config(text=f"Error: {e}", fg="red")
+            messagebox.showerror("Processing Error", f"An error occurred:\n{e}")
+            print(f"LLSM processing failed: {e}")
+
+    def deskew_only(self):
+        """Run deskew-only (no deconvolution) on loaded raw LLSM data."""
+        if self.raw_data_path is None:
+            messagebox.showerror("Error", "No raw LLSM data loaded. Use 'Load Raw LLSM Data' first.")
+            return
+
+        try:
+            self.root.config(cursor="watch")
+            self.root.update()
+            self.llsm_status_label.config(text="Deskewing...", fg="orange")
+            self.root.update()
+
+            params = self.processing_params
+            result = llsm_processor.deskew_only(
+                self.raw_data_path,
+                dz_data=params['dz_data'],
+                dx_data=params['dx_data'],
+                deskew_angle=params['deskew_angle']
+            )
+
+            # Load the deskewed result as the active stack
+            self.stack = result
+            self.mask = np.zeros_like(self.stack, dtype=np.uint8)
+            self.imported_mask = None
+            self.show_mask = True
+            self.z_index = 0
+            self.slider.config(to=len(self.stack) - 1)
+            self.slider.set(0)
+            self.show_slice()
+
+            self.root.config(cursor="")
+            self.llsm_status_label.config(
+                text=f"Deskewed: {self.stack.shape[0]} slices\n"
+                     f"Size: {self.stack.shape[2]}x{self.stack.shape[1]}",
+                fg="green"
+            )
+            print(f"Deskew complete. Output shape: {self.stack.shape}")
+
+        except Exception as e:
+            self.root.config(cursor="")
+            self.root.update()
+            self.llsm_status_label.config(text=f"Error: {e}", fg="red")
+            messagebox.showerror("Deskew Error", f"An error occurred:\n{e}")
+            print(f"Deskew failed: {e}")
+
+
+
+    # ── Paint Method ──
 
     def paint(self, event, erase=False):
         if self.stack is None or self.mask is None:

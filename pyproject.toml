@@ -1,0 +1,23 @@
+[project]
+name = "bitmask-paint"
+version = "0.1.0"
+description = "3D bitmask painting and holography phase mask generation for SLM and LLSM"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "tifffile",
+    "pillow",
+    "matplotlib",
+    "slmsuite",
+]
+
+[project.optional-dependencies]
+# Note: pycudadecon requires CUDA and is distributed via conda-forge.
+# If GPU deconvolution is needed, install it via:
+#   conda install -c conda-forge pycudadecon
+gpu-decon = []
+
+[tool.uv]
+package = false
